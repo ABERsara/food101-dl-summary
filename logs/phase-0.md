@@ -34,7 +34,7 @@
   - מסקנה: לקבוע torch/torchvision בשלב 1 **אחרי** בדיקת `!pip show torch torchvision` בפועל ב-Colab — לא להסתמך על ה-issues.
 - **גרסאות כלי ה-dev** (נלקחו מ-PyPI JSON API ב-11.12.2026, הגרסה היציבה האחרונה):
   `ruff==0.17.7`, `pytest==9.2.0`, `nbqa==1.10.0`, `nbclient==0.11.0`, `ipykernel==7.4.0`, `nbformat==5.11.1`.
-- Python מקומי (פיתוח/בדיקה): **3.14.6** (venv). ה-CI רץ על 3.12 כמו Colab. כלי ה-dev עובדים על שתי הגרסאות.
+- Python מקומי (פיתוח/בדיקה): ה-venv נבנה מחדש עם **Python 3.12.10** (`py -3.12`) כדי להתאים ל-Colab ול-CI (לבקשת המשתמשת). הבדיקות (`ruff`, `pytest`) ירוקות גם ב-3.12.10.
 
 ## פקודות שהורצו + פלט (מקוצר)
 - `git init -b main` → `Initialized empty Git repository`.
