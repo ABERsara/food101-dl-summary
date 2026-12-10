@@ -1,0 +1,26 @@
+# Data & model artifacts (never in git)
+data/
+*.pt
+*.pth
+*.ckpt
+
+# Notebook / env noise
+.ipynb_checkpoints/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Secrets
+.env
+kaggle.json
+
+# SMOKE outputs must never overwrite real results
+outputs/smoke/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

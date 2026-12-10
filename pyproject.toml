@@ -1,0 +1,7 @@
+# Ruff configuration. Target matches Google Colab's current default runtime (Python 3.12).
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
