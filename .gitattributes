@@ -1,0 +1,5 @@
+# Normalize line endings to LF in the repo (keeps CI on Linux consistent with Windows dev).
+* text=auto eol=lf
+*.png binary
+*.pt binary
+*.pth binary
