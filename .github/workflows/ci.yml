@@ -27,16 +27,9 @@ jobs:
             pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
           fi
 
-      - name: Ruff (source + tests)
+      - name: Ruff (source, tests and notebooks)
+        # ruff lints .ipynb natively (imports at the top of a cell are allowed).
         run: ruff check .
-
-      - name: Ruff on notebooks (nbqa)
-        run: |
-          if ls notebooks/*.ipynb >/dev/null 2>&1; then
-            nbqa ruff notebooks/
-          else
-            echo "No notebooks yet — skipping nbqa."
-          fi
 
       - name: Pytest (runs the notebook in SMOKE mode once it exists)
         run: pytest -q
