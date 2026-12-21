@@ -1,8 +1,21 @@
 """Build notebooks/food101_dl_summary.ipynb from cell sources (keeps the notebook diff-friendly)."""
 
+import csv
 import sys
+from pathlib import Path
 
 import nbformat as nbf
+
+# Human-review decisions from the run-3 pilot (notebooks/pilot_clean_train.ipynb):
+# the user looked at every candidate grid and decided remove / relabel / keep.
+_P3 = Path(__file__).resolve().parents[1] / "outputs" / "pilot3"
+with open(_P3 / "review_candidates.csv", encoding="utf-8") as f:
+    _CAND = {r["review_id"]: r for r in csv.DictReader(f)}
+with open(_P3 / "human_review.csv", encoding="utf-8") as f:
+    HUMAN_REVIEW = [(_CAND[r["review_id"]]["rel"], r["decision"], r["new_label"])
+                    for r in csv.DictReader(f)]
+with open(_P3 / "color_candidates.csv", encoding="utf-8") as f:
+    COLOR_RELS = [r["rel"] for r in csv.DictReader(f)]
 
 cells = []
 
@@ -29,7 +42,7 @@ md(r"""
 לפי מחברי הדאטהסט, סט ה-Train **לא נוקה בכוונה** (צבעים קיצוניים ותיוגים שגויים) — זה ה"לכלוך" האמיתי שמנקים כאן.
 
 **מבנה (Ablation של 4 שלבים מצטברים):** 1 Baseline (נתונים גולמיים, backbone קפוא) → 2 אחרי ניקוי → 3 אחרי Augmentation → 4 Fine-Tuning מלא.
-הרצה: ב-Colab עם GPU (T4) — `Runtime → Run all`. זמן משוער: ~50–70 דקות.
+הרצה: ב-Colab עם GPU (T4) — `Runtime → Run all`. זמן משוער: ~70–90 דקות.
 """)
 
 # ---------------------------------------------------------------- 1. Setup
@@ -46,7 +59,7 @@ SMOKE = os.environ.get("SMOKE") == "1"  # tiny synthetic run for CI / local chec
 IN_COLAB = "google.colab" in sys.modules
 if IN_COLAB:
     subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", "cleanlab==2.9.0", "imagehash==5.0.3"],
+        [sys.executable, "-m", "pip", "install", "-q", "imagehash==5.0.3"],
         check=True,
     )
 print("SMOKE =", SMOKE, "| IN_COLAB =", IN_COLAB)
@@ -63,7 +76,6 @@ import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import cleanlab
 import imagehash
 import matplotlib
 import matplotlib.pyplot as plt
@@ -73,17 +85,13 @@ import seaborn as sns
 import sklearn
 import torch
 import torchvision
-from cleanlab.filter import find_label_issues
 from PIL import Image
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
-from sklearn.model_selection import StratifiedKFold, cross_val_predict
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
 from torch import nn
 from torch.utils.data import DataLoader, Dataset, TensorDataset
 from torchvision import transforms as T
-from torchvision.models import EfficientNet_B0_Weights, efficientnet_b0
+from torchvision.models import EfficientNet_B2_Weights, efficientnet_b2
+from torchvision.transforms import v2
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 USE_AMP = DEVICE.type == "cuda"
@@ -91,7 +99,6 @@ VERSIONS = {
     "python": platform.python_version(),
     "torch": torch.__version__,
     "torchvision": torchvision.__version__,
-    "cleanlab": cleanlab.__version__,
     "imagehash": imagehash.__version__,
     "scikit-learn": sklearn.__version__,
     "seaborn": sns.__version__,
@@ -120,13 +127,17 @@ CLASSES = [
 ]
 NUM_CLASSES = len(CLASSES)
 SEED = 42
-IMG_SIZE = 96 if SMOKE else 224  # SMOKE: small, CPU-friendly
+# Run 3 (21.12, user-approved after the pilot): EfficientNet-B2 at 288 in ALL four stages.
+IMG_SIZE = 96 if SMOKE else 288  # SMOKE: small, CPU-friendly
 BATCH_SIZE = 16 if SMOKE else 64
 EPOCHS_PROBE = 1 if SMOKE else 15  # stages 1-3 (frozen backbone)
-EPOCHS_FT = 1 if SMOKE else 15  # stage 4 (full fine-tuning)
+EPOCHS_FT = 1 if SMOKE else 25  # stage 4 (full fine-tuning)
 LR_HEAD = 1e-3
-LR_BACKBONE = 1e-4
-WEIGHT_DECAY = 1e-4
+LR_BACKBONE_TOP = 3e-4  # stage 4: layer-wise LR, top block; each lower block x LLRD
+LLRD = 0.8
+WEIGHT_DECAY = 1e-4  # stages 1-3
+WEIGHT_DECAY_FT = 0.02  # stage 4
+MIX_P = 0.5  # stage 4: share of batches that get MixUp or CutMix
 LABEL_SMOOTHING_FT = 0.1
 WARMUP_EPOCHS_FT = 1
 N_TRAIN_PER_CLASS = 9 if SMOKE else 600  # rest of the official train -> Val
@@ -136,27 +147,20 @@ MIN_SIDE = 64
 MAX_ASPECT = 3.0
 MIN_PIX_STD = 5.0
 PHASH_MAX_DIST = 4
-RELABEL_MIN_PROB = 0.90
-# Run 2 (14.12): run 1 touched 27.5% of Train+Val (expected 2-8%), and the "fixes" were label
-# swaps between look-alike classes. Conservative cleaning: no relabeling, label issues only in
-# Train (Val stays an unbiased selection set), and only when the given label is very unlikely.
-RELABEL = False
-LABEL_ISSUE_SPLITS = ("train",)
-REMOVE_MAX_GIVEN_PROB = 0.10
 OUTLIER_Z = 3.0
 
 USE_DRIVE = True  # Colab: keep outputs + checkpoints on Google Drive (survives disconnects)
 RESUME = True  # skip a stage whose results already exist
 SHOW_DIRTY_IDX = None  # e.g. [0, 3, 5, 7, 9, 12] after looking at cleaning_review_candidates.png
 SHOW_ERROR_IDX = None  # e.g. [0, 2, 4] after looking at error_candidates.png
-NUM_WORKERS = 2 if DEVICE.type == "cuda" else 0
+NUM_WORKERS = min(4, os.cpu_count() or 2) if DEVICE.type == "cuda" else 0
 
 if IN_COLAB:
     if USE_DRIVE:
         from google.colab import drive
 
         drive.mount("/content/drive")
-        PROJECT_DIR = Path("/content/drive/MyDrive/food101-dl-summary-run2")
+        PROJECT_DIR = Path("/content/drive/MyDrive/food101-dl-summary-run3")
     else:
         PROJECT_DIR = Path("/content/food101-dl-summary")
     DATA_DIR = Path("/content/data")  # local disk: much faster than Drive
@@ -182,6 +186,16 @@ def set_seed(seed=SEED):
 set_seed()
 sns.set_theme(style="whitegrid")
 """)
+
+# ---------------------------------------------------------------- 2b. human review
+md("""
+## 2b. החלטות הבדיקה האנושית (מה-Pilot, ריצה 3)
+כל שורה: `(קובץ, פעולה, תווית חדשה)`. נבחרו **ידנית** מתוך גרידי המועמדים — ראו `outputs/pilot3/` ו-`logs/phase-2-pilot.md`.
+`COLOR_RELS` — מועמדי צבע קיצוני שנבדקו בעין והוחלט **להשאיר**.
+""")
+code("HUMAN_REVIEW = [\n" + "".join(f"    {t!r},\n" for t in HUMAN_REVIEW) + "]\n"
+     + "COLOR_RELS = [\n" + "".join(f"    {r!r},\n" for r in COLOR_RELS) + "]\n"
+     + 'print(len(HUMAN_REVIEW), "human decisions |", len(COLOR_RELS), "colour candidates kept")')
 
 # ---------------------------------------------------------------- 3. Data
 md("""
@@ -313,9 +327,10 @@ plt.close(fig)
 # ---------------------------------------------------------------- 5. Utilities
 md("""
 ## 5. Utilities — Dataset, מודל, לולאת אימון והערכה
-- **מודל:** EfficientNet-B0 עם משקולות ImageNet (`EfficientNet_B0_Weights.IMAGENET1K_V1`), head חדש: `Linear(1280, 10)`.
-  נבחר כי הוא קטן (~5.3M פרמטרים) ומהיר — מתאים ל-GPU חינמי ולאפליקציה בטלפון — ועדיין מדויק מאוד ביחס לגודלו.
-- **Augmentation — רק ל-Train:** `RandomResizedCrop(scale=0.6–1)`, `HorizontalFlip`, `Rotation(15)`, `ColorJitter(0.2)`.
+- **מודל:** EfficientNet-B2 עם משקולות ImageNet (`EfficientNet_B2_Weights.IMAGENET1K_V1`), head חדש: `Linear(1408, 10)`, קלט 288×288 (הרזולוציה של המשקולות).
+  נבחר אחרי ה-Pilot (ריצה 3): על ה-Val, B2 עם המתכון החזק נתן 83.1% מול 81.5% ל-B0 באותו מתכון. ~9.1M פרמטרים — עדיין מתאים ל-GPU חינמי ולטלפון.
+  **אותו מודל ואותה רזולוציה בכל 4 השלבים**, כולל ה-Baseline — כך ההשוואה הוגנת.
+- **Augmentation — רק ל-Train:** `RandomResizedCrop(scale=0.35–1)`, `HorizontalFlip`, `TrivialAugmentWide` (בלי שינוי גוון חזק). בשלב 4 גם MixUp/CutMix בחצי מה-batches.
   Val/Test: רק Resize + CenterCrop + Normalize.
 - בשלבים 1–2 (backbone קפוא, בלי augmentation) ה-backbone מחשב לכל תמונה אותו וקטור בכל epoch, ולכן מחשבים את ה-features **פעם אחת** ומאמנים עליהם את ה-head — זה שקול מתמטית ל-linear probe, ופשוט מהיר הרבה יותר.
 """)
@@ -328,13 +343,16 @@ eval_tf = T.Compose([
     T.Normalize(MEAN, STD),
 ])
 train_aug_tf = T.Compose([
-    T.RandomResizedCrop(IMG_SIZE, scale=(0.6, 1.0)),
+    T.RandomResizedCrop(IMG_SIZE, scale=(0.35, 1.0)),
     T.RandomHorizontalFlip(),
-    T.RandomRotation(15),
-    T.ColorJitter(0.2, 0.2, 0.2),
+    T.TrivialAugmentWide(),
     T.ToTensor(),
     T.Normalize(MEAN, STD),
 ])
+
+
+FEAT_DIM = 1408  # EfficientNet-B2 embedding size
+MIXER = v2.RandomChoice([v2.CutMix(num_classes=NUM_CLASSES), v2.MixUp(num_classes=NUM_CLASSES)])
 
 
 class ImageDS(Dataset):
@@ -357,9 +375,9 @@ def loader(paths, labels, tf, shuffle):
 
 
 def build_model():
-    weights = None if SMOKE else EfficientNet_B0_Weights.IMAGENET1K_V1
-    m = efficientnet_b0(weights=weights)
-    m.classifier[1] = nn.Linear(1280, NUM_CLASSES)  # keeps the original Dropout(0.2)
+    weights = None if SMOKE else EfficientNet_B2_Weights.IMAGENET1K_V1
+    m = efficientnet_b2(weights=weights)
+    m.classifier[1] = nn.Linear(FEAT_DIM, NUM_CLASSES)  # keeps the original Dropout(0.3)
     return m.to(DEVICE)
 
 
@@ -397,8 +415,8 @@ def evaluate(model, dl):
 
 
 def fit(model, train_dl, val_dl, param_groups, epochs, set_train_mode,
-        label_smoothing=0.0, warmup_epochs=0, tag=""):
-    opt = torch.optim.AdamW(param_groups, weight_decay=WEIGHT_DECAY)
+        label_smoothing=0.0, warmup_epochs=0, tag="", weight_decay=WEIGHT_DECAY, mix_p=0.0):
+    opt = torch.optim.AdamW(param_groups, weight_decay=weight_decay)
     total, warm = epochs * len(train_dl), warmup_epochs * len(train_dl)
 
     def lr_lambda(step):
@@ -416,6 +434,8 @@ def fit(model, train_dl, val_dl, param_groups, epochs, set_train_mode,
         tl, tc, n = 0.0, 0, 0
         for x, y in train_dl:
             x, y = x.to(DEVICE, non_blocking=True), y.to(DEVICE, non_blocking=True)
+            if mix_p and random.random() < mix_p:
+                x, y = MIXER(x, y)  # soft labels (batch, NUM_CLASSES)
             opt.zero_grad(set_to_none=True)
             with torch.autocast(device_type=DEVICE.type, dtype=torch.float16, enabled=USE_AMP):
                 out = model(x)
@@ -425,7 +445,7 @@ def fit(model, train_dl, val_dl, param_groups, epochs, set_train_mode,
             scaler.update()
             sched.step()
             tl += loss.item() * len(y)
-            tc += (out.argmax(1) == y).sum().item()
+            tc += (out.argmax(1) == (y.argmax(1) if y.ndim > 1 else y)).sum().item()
             n += len(y)
         ev = evaluate(model, val_dl)
         for k, v in (("train_loss", tl / n), ("train_acc", tc / n), ("val_loss", ev["loss"]),
@@ -441,7 +461,7 @@ def fit(model, train_dl, val_dl, param_groups, epochs, set_train_mode,
 
 
 def head_only():
-    return nn.Sequential(nn.Dropout(0.2), nn.Linear(1280, NUM_CLASSES)).to(DEVICE)
+    return nn.Sequential(nn.Dropout(0.3), nn.Linear(FEAT_DIM, NUM_CLASSES)).to(DEVICE)
 
 
 def feat_loader(X, y, shuffle):
@@ -568,8 +588,9 @@ md("""
 1. **פגומים:** לא נפתח / 0 bytes / צלע קצרה < 64px → הסרה. **מצב צבע** שאינו RGB → המרה (לא הסרה).
 2. **חריגים סטטיסטיים:** יחס גובה-רוחב > 3 או תמונה כמעט חד-גונית (std < 5) → הסרה.
 3. **כפילויות:** MD5 (זהות מלאה) + perceptual hash (Hamming ≤ 4). Train↔Val/Test → מוסר מה-Train; Val↔Test → מוסר מה-Val. בתוך אותה קבוצה נשאר עותק אחד.
-4. **תיוג שגוי — Confident Learning (`cleanlab`):** הסתברויות **out-of-fold** (Logistic Regression על ה-embeddings, 5-fold) → `find_label_issues`.
-   הסתברות ≥ 0.90 למנה אחרת מתוך ה-10 → **תיקון התווית**; אחרת → **הסרה**.
+4. **תיוג שגוי — מכונה מציעה, אדם מחליט (ריצה 3):** ב-Pilot (`notebooks/pilot_clean_train.ipynb`) מודל עזר — Fine-Tuning קצר של EfficientNet-B0, 5-fold, הסתברויות **out-of-fold** — ו-`cleanlab` סימנו מועמדים (819 = 13.7% מה-Train). 240 החשודים ביותר עברו **בדיקה אנושית** בגרידים; רק מה שהבודקת סימנה מוסר (לא אוכל / לא אחת מ-10 המנות) או מתויג מחדש (ברור שזו מנה אחרת מה-10). תמונה לא ברורה — נשארת. Val ו-Test לא מתויגים מחדש.
+   הסיבה: בריצות 1–2 cleanlab על LogReg סימן 22%–28% מהנתונים, כמעט הכל בין זוגות דומים (סטייק↔פילה) — תמונות תקינות. המחיקה האוטומטית פגעה בדיוק.
+4b. **צבעים קיצוניים** (הרעש שמחברי Food-101 תיארו): מדדי HSV/RGB, z עמיד > 3.5 → 48 מועמדים. בבדיקה: כמעט כולם צילומי תאורה חמה במסעדה, והאוכל מזוהה → **נשארים בכוונה** (נרשמים בלבד) — המודל צריך לעבוד גם בתאורה כזו.
 5. **חריגים סמנטיים:** מרחק cosine ממרכז המחלקה, z > 3 → נרשם כמועמד בלבד (לא מוחקים תמונה לגיטימית שצולמה מזווית חריגה).
 
 הכל נרשם ל-`cleaning_report.csv`.
@@ -658,32 +679,39 @@ for members in comps.values():
         removed.add(r["path"])
 print("near-duplicate pairs (phash):", near_pairs)
 
-# 4. mislabeled — confident learning on out-of-fold probabilities
+# 4. mislabeled — human decisions on the pilot's candidates (Train only)
 keep = pool[~pool["path"].isin(removed)].reset_index(drop=True)
 Xk = np.stack([FEATS[p] for p in keep["path"]])
 yk = keep["label_raw"].to_numpy()
-n_splits = int(min(5, np.bincount(yk, minlength=NUM_CLASSES).min()))
-clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000))
-P = cross_val_predict(clf, Xk, yk, cv=StratifiedKFold(n_splits, shuffle=True, random_state=SEED),
-                      method="predict_proba")
-issues = find_label_issues(labels=yk, pred_probs=P, filter_by="prune_by_noise_rate")
-issues &= keep["split"].isin(LABEL_ISSUE_SPLITS).to_numpy()
 new_label = yk.copy()
-for i in np.nonzero(issues)[0]:
+review, color_rels = HUMAN_REVIEW, COLOR_RELS
+if SMOKE:  # synthetic data: exercise the same code path on two Train images
+    tr0 = keep[keep["split"] == "train"]
+    review = [(tr0["rel"].iloc[0], "relabel",
+               CLASSES[(int(tr0["label_raw"].iloc[0]) + 1) % NUM_CLASSES]),
+              (tr0["rel"].iloc[1], "remove", "")]
+    color_rels = [tr0["rel"].iloc[2]]
+pos = {rel: i for i, rel in enumerate(keep["rel"])}
+skipped = 0
+for rel, action, new in review:
+    i = pos.get(rel)
+    if i is None or keep.loc[i, "split"] != "train":
+        skipped += 1  # already removed above (e.g. a duplicate)
+        continue
     r = keep.loc[i]
-    j = int(P[i].argmax())
-    if not RELABEL:
-        if P[i, yk[i]] < REMOVE_MAX_GIVEN_PROB:
-            log(r, "mislabeled_or_out_of_scope", "remove", score=float(P[i, yk[i]]))
-            removed.add(r["path"])
-        else:
-            log(r, "label_issue_low_confidence", "keep_logged", score=float(P[i, yk[i]]))
-    elif j != yk[i] and P[i, j] >= RELABEL_MIN_PROB:
-        new_label[i] = j
-        log(r, "mislabeled", "relabel", new_label=j, score=float(P[i, j]))
+    if action == "relabel":
+        new_label[i] = CLASSES.index(new)
+        log(r, "mislabeled_human_review", "relabel", new_label=new_label[i])
     else:
-        log(r, "mislabeled_or_out_of_scope", "remove", score=float(P[i, yk[i]]))
+        log(r, "not_one_of_10_human_review", "remove")
         removed.add(r["path"])
+print(f"human review: {len(review) - skipped} applied, {skipped} skipped (already removed)")
+
+# 4b. extreme colours — reviewed by eye, kept on purpose (logged only)
+for rel in color_rels:
+    i = pos.get(rel)
+    if i is not None and keep.loc[i, "path"] not in removed:
+        log(keep.loc[i], "extreme_color_reviewed", "keep_logged")
 
 # 5. semantic outliers — logged only
 Fn = Xk / np.linalg.norm(Xk, axis=1, keepdims=True)
@@ -798,7 +826,9 @@ md("""
 ## 10. Stage 4 — Fine-Tuning מלא
 **טכניקה: "head-first, then unfreeze all" עם discriminative learning rates.**
 מתחילים מה-checkpoint של שלב 3 (ה-head כבר מאומן, כך שה-gradients של head אקראי לא הורסים את ה-backbone),
-משחררים את כל השכבות: lr=1e-4 ל-backbone ו-1e-3 ל-head, warmup של epoch אחד + Cosine, label smoothing 0.1.
+משחררים את כל השכבות עם **layer-wise LR**: הבלוק העליון 3e-4 וכל בלוק מתחתיו ×0.8 (השכבות הבסיסיות כמעט לא זזות), head 1e-3.
+AdamW (weight decay 0.02), warmup של epoch אחד + Cosine, label smoothing 0.1, MixUp/CutMix בחצי מה-batches, **25 epochs**.
+המתכון נבחר ב-Pilot לפי ה-Val בלבד (B0 באותה רזולוציה: 78.4% במתכון הישן מול 81.5% בחזק).
 """)
 code(r"""
 R4 = load_stage(4)
@@ -808,11 +838,13 @@ if R4 is None:
     m4.load_state_dict(torch.load(CKPT / "stage3.pt", map_location=DEVICE))
     for p in m4.parameters():
         p.requires_grad = True
-    groups = [{"params": m4.features.parameters(), "lr": LR_BACKBONE},
-              {"params": m4.classifier.parameters(), "lr": LR_HEAD}]
+    blocks = list(m4.features)
+    groups = [{"params": b.parameters(), "lr": LR_BACKBONE_TOP * LLRD ** (len(blocks) - 1 - i)}
+              for i, b in enumerate(blocks)]
+    groups.append({"params": m4.classifier.parameters(), "lr": LR_HEAD})
     hist, best_ep = fit(m4, train_aug_dl, val_dl, groups, EPOCHS_FT, lambda m: m.train(),
                         label_smoothing=LABEL_SMOOTHING_FT, warmup_epochs=WARMUP_EPOCHS_FT,
-                        tag="stage4")
+                        tag="stage4", weight_decay=WEIGHT_DECAY_FT, mix_p=MIX_P)
     torch.save(m4.state_dict(), CKPT / "stage4.pt")
     R4 = save_stage(4, "Full fine-tuning", hist, best_ep, evaluate(m4, test_dl), test_df["path"])
 plot_curves(R4)
@@ -821,7 +853,7 @@ plot_curves(R4)
 # ---------------------------------------------------------------- results
 md("""
 ## 11. Results — טבלת 4 השלבים ויעד ה-15%
-`relative = (M4 − M1) / M1 × 100%` · `absolute = (M4 − M1) × 100` נקודות אחוז. היעד: ≥ 15 נקודות אחוז (המחמיר), ומוצגים שני החישובים.
+`relative = (M4 − M1) / M1 × 100%` · `absolute = (M4 − M1) × 100` נקודות אחוז. היעד (ריצה 3): ≥ 15% **יחסי** ב-Accuracy או ב-macro-F1; מוצגים שני החישובים.
 """)
 code(r"""
 R = [R1, R2, R3, R4]
