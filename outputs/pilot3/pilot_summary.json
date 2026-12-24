@@ -1,0 +1,84 @@
+{
+  "smoke": false,
+  "versions": {
+    "python": "3.13.18",
+    "torch": "2.14.1+cu130",
+    "torchvision": "0.29.1+cu130",
+    "cleanlab": "2.9.0",
+    "numpy": "2.4.6",
+    "pandas": "2.2.3",
+    "matplotlib": "3.10.0",
+    "device": "Tesla T4"
+  },
+  "part_a": {
+    "oof_accuracy": 0.7545,
+    "flagged": 819,
+    "flagged_pct_train": 13.65,
+    "flagged_and_p_given_lt_0.10": 365,
+    "run2_logreg_reference": {
+      "flagged": 1639,
+      "removed_p_given_lt_0.10": 1354
+    }
+  },
+  "color_candidates": 48,
+  "review_candidates": 240,
+  "pilot": {
+    "b0_288_strong": {
+      "name": "b0_288_strong",
+      "arch": "b0",
+      "img": 288,
+      "recipe": "strong",
+      "stage1_val": {
+        "accuracy": 0.7313333333333333,
+        "macro_f1": 0.7306350560929016
+      },
+      "stage1_best_epoch": 15,
+      "stage4_val": {
+        "accuracy": 0.8153333333333334,
+        "macro_f1": 0.8141222143893854
+      },
+      "stage4_best_epoch": 23,
+      "val_relative_gain_acc_pct": 11.485870556061998,
+      "val_relative_gain_f1_pct": 11.42665652301636,
+      "minutes": 22.782020390033722
+    },
+    "b2_288_strong": {
+      "name": "b2_288_strong",
+      "arch": "b2",
+      "img": 288,
+      "recipe": "strong",
+      "stage1_val": {
+        "accuracy": 0.7266666666666667,
+        "macro_f1": 0.7262427890062737
+      },
+      "stage1_best_epoch": 8,
+      "stage4_val": {
+        "accuracy": 0.8313333333333334,
+        "macro_f1": 0.830516254420021
+      },
+      "stage4_best_epoch": 23,
+      "val_relative_gain_acc_pct": 14.403669724770644,
+      "val_relative_gain_f1_pct": 14.35793470065649,
+      "minutes": 24.07547442118327
+    },
+    "b0_288_old": {
+      "name": "b0_288_old",
+      "arch": "b0",
+      "img": 288,
+      "recipe": "old",
+      "stage1_val": {
+        "accuracy": 0.7313333333333333,
+        "macro_f1": 0.7306350560929016
+      },
+      "stage1_best_epoch": 15,
+      "stage4_val": {
+        "accuracy": 0.784,
+        "macro_f1": 0.7833267297963038
+      },
+      "stage4_best_epoch": 15,
+      "val_relative_gain_acc_pct": 7.2014585232452255,
+      "val_relative_gain_f1_pct": 7.211763692967721,
+      "minutes": 15.919721988836924
+    }
+  }
+}

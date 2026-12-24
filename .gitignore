@@ -24,3 +24,7 @@ outputs/smoke/
 .DS_Store
 .vscode/
 .idea/
+outputs/smoke_pilot/
+outputs/pilot3/oof/
+outputs/pilot3/figures/review_page_*.png
+outputs/pilot3/checkpoints/
